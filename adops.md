@@ -1,0 +1,178 @@
+# AdOps｜广告素材预审与证据核验
+
+[项目首页](README.md)　·　[AdOps 源码](https://github.com/HITGoose/adops)　·　[样例](#赠品海报)　·　[架构](#服务架构)　·　[预审流程](#预审流程)　·　[检索](#两层排名融合)　·　[幂等](#请求防重)　·　[评测](#评测结果)
+
+投放人员提交广告文案，系统给出预审建议、对应原句和可回查的政策条款。证据不足时保留问题并交由审核员处理。
+
+## 赠品海报
+
+> “下单即送豪华厨房大礼包。” 如果查询只剩“智能电饭煲活动海报”，系统还能找到关于赠品披露的条款吗？
+
+[样本 061 的完整运行记录](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-online-dualrrf-runs.json#L2802) 展示了一次从输入到建议的预审。以下结论来自该次项目评测。
+
+| 步骤 | 系统做了什么 | 可检查的输出 |
+|---|---|---|
+| 规划 | 小模型把文案压缩成“智能电饭煲活动海报”。原文保留在 `query`，扩展词另存到 `keyword` | 扩展词遗漏了“赠品” |
+| 检索 | 原文与扩展词分别搜索后合并 | 5 条候选，首条是 `CN-ADLAW/v2021/ART-08` |
+| 裁决 | 规则未命中。DeepSeek 从候选编号中选出 38，指出赠品种类、数量、领取期限等信息不全 | `需修改`，模型报告置信度 0.95 |
+| 建议 | 定位广告原句，建议删除，让投放人员补充真实活动条件后再提交 | `replacement` 为空字符串 |
+| 核验 | 逐项比对候选条款和素材原句 | `verified=true`，本例无人工工单 |
+
+这样能避免凭空补出“送两套、周五截止”等信息。代价是删除整句的建议比较粗，仍需业务方补全真实条件。
+
+## 服务架构
+
+```mermaid
+flowchart TD
+    A["React 工作台"] -->|单条预审和批量提交| B["FastAPI 接口"]
+    B -->|单条请求| C["LangGraph 预审"]
+    B -->|限流和批量任务| D["Redis"]
+    D --> E["Celery Worker"]
+    E --> C
+    C -->|检索与工单工具| F["MCP Server"]
+    F --> G["政策检索"]
+    B -->|政策问答| G
+    G --> H[("MySQL 条款与业务记录")]
+    G --> I[("pgvector 向量索引")]
+    C -->|会话、结论和审计| H
+    C -.-> J["可选 Langfuse 追踪"]
+```
+
+[Compose 配置](https://github.com/HITGoose/adops/blob/main/docker-compose.yml) 启动前端、API、Redis、Worker、MCP Server、MySQL 和 pgvector 七个服务。图中 LangGraph 和检索是代码模块，Langfuse 可按需外接。向量存储还提供 Milvus 适配。
+
+| 入口 | 请求如何执行 | 用户如何拿到结果 |
+|---|---|---|
+| `POST /api/v1/creative/precheck` | FastAPI 校验身份、认领请求，保存素材快照和会话，再运行预审图 | 通过 SSE 逐步收到进度、候选证据、结论或工单信息 |
+| `POST /api/v1/creative/precheck/batch` | 先返回 202，任务由 Celery Worker 消费 | `GET /api/v1/tasks/{id}` 查询进度，可单独重试失败项 |
+| `POST /api/v1/policy/ask` | 按问题检索政策，模型不可用时保留原文证据 | 查阅条款、版本和出处 |
+
+**工具和流程各管一件事。** [MCP 服务](https://github.com/HITGoose/adops/blob/main/mcp_server/server.py#L72) 暴露 `search_ad_policy`、`check_creative_compliance`、`submit_workflow`、`build_appeal_pack` 四个工具。预审图通过第一个工具找政策，需要人工时通过第三个工具建工单。主链的语义裁决在 Checker 内完成。申诉使用单独的入口来组织材料和相似案例。
+
+[接口定义](https://github.com/HITGoose/adops/blob/main/backend/app/api/routes.py#L98) · [后台任务](https://github.com/HITGoose/adops/blob/main/backend/app/tasks/jobs.py) · [工具实现](https://github.com/HITGoose/adops/blob/main/mcp_server/tools/operations.py)
+
+## 预审流程
+
+```mermaid
+flowchart TD
+    A["Planner 原文与扩展词"] --> B["Retriever 检索"]
+    B --> C{"证据检查"}
+    C -->|首轮为空，换词一次| B
+    C -->|重检为空或需转人| H["保存结果，提交人工工单"]
+    C -->|有候选| D{"Checker 判定"}
+    D -->|无法裁决| H
+    D -->|需生成建议| E["Generator 定位原句"]
+    E -->|有草稿| F{"Verifier 核验"}
+    D -->|通过或已有规则草稿| F
+    E -->|生成失败| H
+    F -->|首次核验失败| E
+    F -->|再次失败或需要复核| H
+    F -->|核验通过且无需复核| G["保存并返回建议"]
+```
+
+[流程定义](https://github.com/HITGoose/adops/blob/main/backend/app/services/agent/flow.py#L577) 中，每个节点只更新一部分状态。条件边根据状态决定下一步。`query` 保存原文，`keyword` 保存扩展词，`evidence` 存放检索候选，`citations` 存放选用依据，`draft` 保存建议，`retry_count` 限制回退次数。`trace_id` 将各节点的耗时、模型开销和审计串在一起。
+
+| 关键分支 | 触发条件和处理方式 |
+|---|---|
+| 没有证据 | 首轮空召回且无转人工标记，沿用原句并换一组扩展词重检一次。第二次仍空就交给人。见 [031](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-online-dualrrf-runs.json#L1332) |
+| 找到候选但无法采用 | Checker 检查首条得分。即使过了门槛，模型仍可返回 `NO_APPLICABLE_EVIDENCE`。如 [113](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-online-dualrrf-runs.json#L5072) 问节假日加班工资 |
+| 已有草稿 | L1 硬规则命中可直接生成删除草稿。L2 模型判通过时使用空建议。二者直接核验 |
+| 需要生成 | L2 判拒绝或需修改且还没有草稿，Generator 指出原句和相应条款。第一次核验失败才回到 Generator 重写一次 |
+| 需要复核 | 高风险、置信度不足或模型要求复核时，引用全部核对通过也会建工单。保存状态后本次图执行结束 |
+
+**格式错误和引用错误分开处理。** [结构化输出](https://github.com/HITGoose/adops/blob/main/backend/app/services/agent/model.py#L84) 使用 JSON Schema 和 Pydantic 检查数据格式，解析失败可重试一次。Checker 限制 `citation_ids` 的可选范围。[Verifier](https://github.com/HITGoose/adops/blob/main/backend/app/services/agent/flow.py#L420) 检查 ID 是否属于候选，逐项比对政策编号、版本、条款号和引文。非通过建议还要匹配原句、已引用的条款及空替换文本。核验失败后重写建议不会要求用户重新上传广告。
+
+**人工审核如何继续？** [工单交接](https://github.com/HITGoose/adops/blob/main/backend/app/services/agent/flow.py#L506) 先保存结果，通过工具提交，工具失败则尝试本地入队。审核员另发 `POST /api/v1/tickets/{id}/decide`，推翻原建议时[需要记录理由](https://github.com/HITGoose/adops/blob/main/backend/app/api/records.py#L87)。巡检对在投素材只创建预警并通知运营，保留原投放状态。
+
+## 两层排名融合
+
+[语料清单](https://github.com/HITGoose/adops/blob/main/data/policies_real/sources.json) 对应 23 份资料、870 条可追溯条款。每条带有政策编号、版本、条款号、原文与位置。查询时限定行业及通用类目，并检查生效区间。
+
+```mermaid
+flowchart TD
+    A["广告原文"] --> B["原句主查询"]
+    A --> C["小模型扩展词，可选"]
+    B --> D["原句 BM25 与向量分别召回"]
+    C --> E["扩展词 BM25 与向量分别召回"]
+    D --> F["第一层 RRF，原句前五"]
+    E --> G["第一层 RRF，扩展词前五"]
+    F -->|权重 1| H["第二层按条款 ID 合并排名"]
+    G -->|权重 0.5| H
+    H --> I["最多五条候选，交给 Checker"]
+```
+
+### 第一层解决怎么搜
+
+[单查询融合](https://github.com/HITGoose/adops/blob/main/backend/app/services/rag/search.py#L282) 将同一句话交给两路检索。BM25 匹配关键词，中文向量模型 `BAAI/bge-small-zh-v1.5` 把文本表示成 512 维向量，按余弦相似度补充语义接近的候选。每路最多召回 20 条，过各自门槛后按条款编号合并，保留前 5。
+
+BM25 分数和余弦相似度尺度不同。RRF 让两边都按名次投票，每一路的第 r 名贡献 `1 / (60 + r)`，没入榜贡献 0。代码对精确命中另有加分。融合的对象是**条款**。
+
+### 第二层解决用什么搜
+
+[双查询融合](https://github.com/HITGoose/adops/blob/main/backend/app/services/rag/search.py#L367) 给原句权重 1，扩展词权重 0.5。扩展词为空或与原文相同时，只需查原句。忽略精确命中的额外奖励，普通条款可这样计算。
+
+| 出现位置 | 得分 | 实际作用 |
+|---|---:|---|
+| 只在原句排第 5 | 1 / 65 ≈ 0.01538 | 主查询前五中的最低基准分 |
+| 只在扩展词排第 1 | 0.5 / 61 ≈ 0.00820 | 原句已满五条时无法挤入 |
+| 原句第 2，扩展词第 1 | 1 / 62 + 0.5 / 61 ≈ 0.02433 | 可能超过只在原句排第 1 的条款 |
+
+**这轮改写有没有用？** 原句召回不足五条时，扩展词可以补空位。共同命中的条款也能调整位置。但同一组 90 条域内样本中，仅原句与双查询都命中 83 条，首位命中反而从 64 条降为 56 条。对比旧版，主要收益来自恢复原文。若下游只读第一条，需要重新评估扩展词权重。
+
+本轮未启用 Cross-Encoder。主模型会阅读全部候选，本地 CPU 对 20 条精排的额外 P95 约为 1.1 秒。[十万条合成向量测试](https://github.com/HITGoose/adops/blob/main/data/eval/vector-storage-benchmark-100k.md) 用于存储选型，和这里的 870 条业务条款分开统计。
+
+## 请求防重
+
+一次预审可能在等待模型时耗费数秒。为了让重复请求能尽快拿到处理状态，服务先用短事务取得执行权，释放数据库锁后再调用外部服务。
+
+```mermaid
+flowchart TD
+    A["写请求携带 X-Request-ID"] --> B["MySQL 短事务锁定请求行"]
+    B --> C{"请求内容摘要相同吗"}
+    C -->|否| D["422 同编号内容冲突"]
+    C -->|是| E{"已有完成结果吗"}
+    E -->|是| F["重放保存的响应"]
+    E -->|否| G{"其他执行者仍持有效租约吗"}
+    G -->|是| H["503 稍后用相同编号重试"]
+    G -->|否| I["领取租约，释放行锁"]
+    I --> J["执行检索或模型调用"]
+    J --> K["核对租约令牌，写回结果"]
+```
+
+[claim_request 与 finish_claim](https://github.com/HITGoose/adops/blob/main/backend/app/api/storage.py#L40) 将操作名、广告主、调用者和请求编号组成键。请求体按键排序后另算 SHA-256 摘要。MySQL 插入或定位请求行，再用 `FOR UPDATE` 进行检查。租约有效期为 10 分钟，过期且无结果时可以接手。旧令牌无法覆盖新执行者的响应。若有外部副作用，下游仍须自行防重。
+
+| 故障或并发测试 | 实际观察 |
+|---|---|
+| `policy/ask` 接口，16 个同键请求同时到达 | 1 个 200、15 个 503。完成后再重放 16 次全部 200，只创建 1 条会话 |
+| 同一编号改内容 | 10 次都返回 422 |
+| Redis 限流，20 并发发出 150 次请求 | 120 次成功，30 次收到 429 |
+| 冻结 pgvector | 4 次向量超时、6 次并发槽已满，10 次都由 BM25 返回证据。恢复后 9/10 重新走向量路径 |
+
+向量检索故障时还可以按词查找。MCP 检索工具失败时，Retriever 会尝试进程内搜索并标记人工复核。主模型不可用时，预审转交人工。三种故障分别影响召回、工具调用和裁决能力。
+
+[并发与故障报告](https://github.com/HITGoose/adops/blob/main/data/eval/step4-concurrency-report.md) · [原始结果](https://github.com/HITGoose/adops/blob/main/data/eval/step4-concurrency-results.json) · [工单重试队列](https://github.com/HITGoose/adops/blob/main/mcp_server/tools/retry_queue.py)
+
+## 评测结果
+
+**阶段 B · DeepSeek 在线模型复测**。自建 `adops-gold-v2` 共 120 条，每类 30 条。通过、拒绝、需修改三类共 90 条有目标条款，另 30 条为超纲输入。首轮使用改写覆盖原文，复测同时恢复原文主查询并修复中文切句。
+
+| 指标 | 首轮 | 修复后 | 计算口径 |
+|---|---:|---:|---|
+| Recall@5 | 63/90 | **83/90 · 92.22%** | 前五中有目标条款 |
+| 域内最终裁决准确率 | 69/90 | **79/90 · 87.78%** | 与标注一致，域内弃权计错 |
+| 明确违规召回率 | 24/30 | **28/30 · 93.33%** | 应拒绝的样本中实际给出拒绝的比例 |
+| 引用准确率 | 76.28% | **91.38%** | 复测有引用的 87 条各算一次正确引用占比，再取平均 |
+| 超纲强行裁决 | 0/30 | **0/30** | 面对超出范围的问题仍给出裁决的次数 |
+
+**11 条域内错误。** 8 条应修改被判拒绝。另有 2 条应拒绝和 1 条应通过的样本弃权。30 条应拒绝中，28 条得到拒绝，另外 2 条交由人工处理。超纲组中，19 条在检索阶段被拦下，11 条由模型判定候选不适用。
+
+**三条排错线索**
+
+- [050 · 引用可追溯仍会选错](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-online-dualrrf-runs.json#L2243)。结论判对拒绝，引用 ART-15，标注却是 ART-17。Verifier 可以核对出处与原文，条款是否最适用仍要单独评分。
+- [058 · 修复前](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-online-runs.json#L2635) 的楼盘广告以感叹号和中文右引号收尾。旧切句漏掉右引号，导致 `SUGGESTION_POSITION_NOT_IN_ORIGINAL`。[切句规则](https://github.com/HITGoose/adops/blob/main/backend/app/services/rag/compliance.py#L7) 保留句末引号后，[复测](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-online-dualrrf-runs.json#L2652) 核验通过，拒绝建议仍进入人工复核。
+- **规则覆盖不足。** L1 模板依赖演示政策里的固定措辞，真实条款的文体变化使本轮域内命中为 0/90。要评估规则分流收益，需要补充带条款编号的规则并在独立样本上测试。
+
+这些结果来自同一套自建题上的迭代，尚未验证独立盲测或真实投放效果。预审结论供审核人员参考。
+
+[阶段 B 报告](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-report.md) · [标注集](https://github.com/HITGoose/adops/blob/main/data/eval/adops-gold-v2.jsonl) · [首轮明细](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-online-runs.json) · [复测明细](https://github.com/HITGoose/adops/blob/main/data/eval/stage-b-online-dualrrf-runs.json)
+
+[项目首页](README.md)　·　[AdOps 源码](https://github.com/HITGoose/adops)　·　[场景验证](scenarios.md)
