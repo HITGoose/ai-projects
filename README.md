@@ -51,7 +51,7 @@ flowchart LR
 
 开发时我发现，小模型把这段广告概括成了“智能电饭煲活动海报”，恰好漏了“送礼包”。所以我把原文保留下来，让系统既用原文查，也用模型提炼的词查。这次靠原文找回了和赠品有关的规定。
 
-[看这条广告的实际结果](adops.md#赠品海报)　·　[看完整流程](adops.md#预审流程)　·　[看项目代码](https://github.com/HITGoose/adops)
+[看这条广告的实际结果](adops.md#赠品海报)　·　[看完整流程](adops.md#预审流程)　·　[看项目代码](https://github.com/HITGoose/adops-agent)
 
 ## 两个项目里最容易出错的地方
 
