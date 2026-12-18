@@ -1,4 +1,6 @@
-# Sheen Style 和 AdOps
+# SHEIN AI 创新挑战赛｜Sheen Style 多站点穿搭互动营销平台
+
+[查看 Sheen Style 项目](sheen-style.md)　·　[AdOps｜广告合规工作流服务](adops.md)
 
 我做过两个电商相关的 AI 项目。第一个是我和三位队友一起做的，帮运营把一次促销做成顾客能玩的换装游戏。第二个是我独立做的，在广告发出去之前，帮投放人员找出哪句话有风险、为什么、该怎么改。
 
